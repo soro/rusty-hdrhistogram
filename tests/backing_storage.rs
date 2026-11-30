@@ -47,6 +47,34 @@ fn resizable_inline_storage_preserves_counts_through_retirement() {
 }
 
 #[test]
+fn live_read_views_leave_the_default_collector_unpinned() {
+    std::thread::spawn(|| {
+        let integer = ResizableConcurrentHistogram::builder().significant_digits(0).build().unwrap();
+        let double = ConcurrentDoubleHistogram::builder().significant_digits(0).build().unwrap();
+        integer.record_value(1).unwrap();
+        double.record_value(1.0).unwrap();
+        assert!(!crossbeam_epoch::is_pinned());
+
+        // A pin here would delay deferred frees for unrelated histograms too.
+        let integer_view = integer.read_view();
+        assert!(!crossbeam_epoch::is_pinned());
+        integer.record_value(1).unwrap();
+        assert_eq!(
+            integer_view.recorded_values().try_next(),
+            Err(hdrhistogram::IterationError::ConcurrentModification)
+        );
+        drop(integer_view);
+
+        let double_view = double.read_view();
+        assert!(!crossbeam_epoch::is_pinned());
+        double.record_value(1.0).unwrap();
+        assert_eq!(double_view.get_count_at_value(1.0), 2);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn double_inline_storage_survives_range_shifts_and_growth() {
     let histogram = ConcurrentDoubleHistogram::builder().significant_digits(0).build().unwrap();
     for value in [1.0, 1.0 / 1_024.0, 1_024.0] {

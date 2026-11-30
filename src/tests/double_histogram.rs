@@ -7,6 +7,26 @@ const NUMBER_OF_SIGNIFICANT_VALUE_DIGITS: u8 = 3;
 const TEST_VALUE_LEVEL: f64 = 4.0;
 
 #[test]
+fn live_percentile_at_or_below_uses_counts_from_the_same_scan() {
+    let histogram = ConcurrentDoubleHistogram::builder()
+        .significant_digits(1)
+        .highest_to_lowest_value_ratio(1_024)
+        .build()
+        .unwrap();
+    assert_eq!(100.0, histogram.get_percentile_at_or_below_value(0.0));
+    // Establish the range before capturing a view; the following writes can
+    // then proceed while the view holds the structural lock.
+    histogram.record_value(16.0).unwrap();
+    let view = histogram.read_view();
+    histogram.record_value_with_count(16.0, 9).unwrap();
+    assert_eq!(100.0, view.get_percentile_at_or_below_value(16.0));
+    histogram.record_value_with_count(17.0, 30).unwrap();
+    assert_eq!(25.0, view.get_percentile_at_or_below_value(16.0));
+    assert_eq!(0.0, view.get_percentile_at_or_below_value(15.0));
+    assert_eq!(100.0, view.get_percentile_at_or_below_value(17.0));
+}
+
+#[test]
 fn double_histogram_builders_construct_expected_variants() {
     let mut histogram = DoubleHistogram::builder()
         .significant_digits(3)

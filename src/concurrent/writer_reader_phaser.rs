@@ -65,6 +65,11 @@ impl WriterReaderPhaser {
             _guard: guard,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn reader_is_locked(&self) -> bool {
+        self.reader_lock.is_locked()
+    }
 }
 
 pub struct WriterCriticalSectionGuard<'a> {

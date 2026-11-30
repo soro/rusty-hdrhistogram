@@ -19,6 +19,9 @@ that future changes must preserve.
   exposed.
 - An interval sample may recycle its sampled histogram only after clearing it
   and republishing it through the recorder swap.
+- After the handoff, a multiwriter sample owns the detached histogram and can
+  free it while writers record into the next interval. At final destruction
+  the recorder core exclusively owns the active histogram.
 
 ## Single-Writer Recorder Ownership
 
@@ -61,6 +64,10 @@ that future changes must preserve.
   relaxed because they are ordered after the acquire pointer load.
 - Both arrays must be updated across two flips for metadata-only changes so
   either array can later become active with the same interpretation.
+- A live read view holds the structural lock from before it loads the two
+  backing pointers until its last access to them. This keeps the pair alive
+  without pinning the shared epoch collector. Resize retires detached arrays,
+  and the histogram destructor frees the two arrays it still owns.
 
 ## Concurrent Double Histogram Range Shifts
 
@@ -68,12 +75,17 @@ that future changes must preserve.
   double-to-integer conversion ratio with the active count array.
 - Slot selection must read the conversion ratio from the same active array that
   receives the count update.
-- Range-shift paths update the active range limits and then shift or republish
-  the backing arrays while holding the range lock.
+- Writers read the range limits before entering the writer critical section.
+  Range shifts must keep candidate limits local while the backing operation
+  can still fail. On success, publish the limits and conversion ratio, advance
+  the generation, and then reopen the writer gate.
 - Empty and zero-only histograms still need to publish offset and conversion
   ratio changes, even when there are no non-zero buckets to move.
 - Saturating double histograms may clamp slot selection, but normal recording
   should still avoid saturating the count addition path for performance.
+- Self-add holds the structural lock, closes the same writer gate, and drains
+  admitted writers before doubling both backing arrays and the total. Bucket
+  mappings and range limits stay valid throughout the operation.
 
 ## Testing Expectations
 

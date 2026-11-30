@@ -103,7 +103,6 @@ impl ResizableConcurrentHistogramBuilder {
 pub struct ResizableConcurrentReadView<'a> {
     histogram: &'a ResizableConcurrentHistogram,
     _phase_guard: PhaseFlipGuard<'a>,
-    _epoch_guard: epoch::Guard,
     active_counts: *const InlineBackingArray<AtomicU64>,
     inactive_counts: *const InlineBackingArray<AtomicU64>,
     settings: HistogramSettings,
@@ -137,8 +136,9 @@ pub(crate) struct ResizableStructuralMutation<'a> {
 
 impl Drop for ResizableConcurrentHistogram {
     fn drop(&mut self) {
+        // Exclusive ownership covers the two current arrays. Resize callbacks
+        // own the detached arrays and can reclaim those independently.
         unsafe {
-            self.wrp.reader_lock().flip();
             InlineBackingArray::dealloc(self.active_counts.load(Ordering::SeqCst));
             InlineBackingArray::dealloc(self.inactive_counts.load(Ordering::SeqCst));
         }
@@ -189,7 +189,9 @@ impl ResizableConcurrentHistogram {
         }
     }
 
-    fn active_counts<'g>(&self, _guard: &'g epoch::Guard, ordering: Ordering) -> &'g InlineBackingArray<AtomicU64> {
+    fn active_counts<'g>(&'g self, _guard: &'g epoch::Guard, ordering: Ordering) -> &'g InlineBackingArray<AtomicU64> {
+        // Callers pin the default collector used by resize. Borrowing the owner
+        // also keeps the current allocation alive, as Drop frees it directly.
         unsafe { &*self.active_counts.load(ordering) }
     }
 
@@ -220,7 +222,8 @@ impl ResizableConcurrentHistogram {
     /// bucket values while the view is encoded or queried.
     pub fn read_view(&self) -> ResizableConcurrentReadView<'_> {
         let phase_guard = self.wrp.reader_lock();
-        let epoch_guard = epoch::pin();
+        // Replacing or retiring either pointer requires this structural lock.
+        // The view holds it from before the loads through its last pointer access.
         unsafe {
             let active_counts = &*self.active_counts.load(Ordering::Acquire);
             let inactive_counts = &*self.inactive_counts.load(Ordering::Relaxed);
@@ -231,7 +234,6 @@ impl ResizableConcurrentHistogram {
             ResizableConcurrentReadView {
                 histogram: self,
                 _phase_guard: phase_guard,
-                _epoch_guard: epoch_guard,
                 active_counts,
                 inactive_counts,
                 settings,
@@ -1100,6 +1102,22 @@ impl ResizableStructuralMutation<'_> {
         self.histogram.count_at_index_locked(index)
     }
 
+    /// The caller must close the double histogram's writer gate and drain the
+    /// previous writer phase so each recording is doubled in full or left alone.
+    pub(crate) fn double_counts(&mut self) {
+        let double = |count: &AtomicU64| {
+            count.store(count.load(Ordering::Relaxed).wrapping_mul(2), Ordering::Relaxed);
+        };
+        for backing in [&self.histogram.active_counts, &self.histogram.inactive_counts] {
+            // The structural lock keeps both allocations live for this traversal.
+            let array = unsafe { &*backing.load(Ordering::Relaxed) };
+            for index in 0..array.length() {
+                double(unsafe { array.get_unchecked(index) });
+            }
+        }
+        double(&self.histogram.total_count);
+    }
+
     pub(crate) fn shift_values_left_with_conversion_ratio(
         &mut self,
         number_of_binary_orders_of_magnitude: u32,
@@ -1399,6 +1417,15 @@ mod tests {
     use std::sync::{mpsc, Barrier};
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn live_read_view_holds_the_structural_lock_until_dropped() {
+        let histogram = ResizableConcurrentHistogram::new(0).unwrap();
+        let view = histogram.read_view();
+        assert!(histogram.wrp.reader_is_locked());
+        drop(view);
+        assert!(!histogram.wrp.reader_is_locked());
+    }
 
     #[test]
     fn frozen_snapshot_equality_needs_no_structural_locks() {

@@ -89,8 +89,8 @@ impl_interval_sample_wrapper!(ResizableIntervalSample, ResizableConcurrentHistog
 
 impl<'a, 'b: 'a, T: RecordableHistogram> Drop for IntervalSampleCore<'a, 'b, T> {
     fn drop(&mut self) {
+        // The handoff drained this buffer's writers before the sample acquired it.
         unsafe {
-            self.guard.flip();
             mem::drop(Box::from_raw(self.histogram.load(Ordering::SeqCst)));
         }
     }
@@ -187,8 +187,8 @@ impl<'a, 'b: 'a, P: OverflowPolicy> DoubleIntervalSample<'a, 'b, P> {
 
 impl<'a, 'b: 'a, P: OverflowPolicy> Drop for DoubleIntervalSample<'a, 'b, P> {
     fn drop(&mut self) {
+        // The handoff drained this buffer's writers before the sample acquired it.
         unsafe {
-            self.guard.flip();
             mem::drop(Box::from_raw(self.histogram.load(Ordering::SeqCst)));
         }
     }

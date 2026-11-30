@@ -393,8 +393,9 @@ impl<T> RecorderCore<T> {
 
 impl<T> Drop for RecorderCore<T> {
     fn drop(&mut self) {
+        // Writer calls borrow the core, and split handles keep it alive via Arc.
+        // At final drop the core exclusively owns the active buffer.
         unsafe {
-            self.recording_phaser.reader_lock().flip();
             mem::drop(Box::from_raw(self.active_histogram.load(Ordering::SeqCst)));
         }
     }
@@ -874,5 +875,70 @@ impl<P: OverflowPolicy> SingleWriterDoubleSamplerWithPolicy<P> {
             self.inactive_histogram.replace(histogram).is_none(),
             "single-writer double sampler already owns an inactive histogram"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DoubleRecorder, FixedRecorder, RecorderCore, ResizableRecorder};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    fn drop_sample_during_next_write<T: Sync, S>(core: &RecorderCore<T>, sample: S, record: fn(&T)) {
+        let (started, writer_started) = mpsc::channel();
+        let (dropped, sample_dropped) = mpsc::channel();
+        let timeout = Duration::from_secs(if cfg!(miri) { 180 } else { 5 });
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let _writer = core.begin_writer_critical_section();
+                // SAFETY: the writer guard covers the active pointer load and both recordings.
+                let active = unsafe { &*core.active() };
+                record(active);
+                started.send(()).unwrap();
+                sample_dropped
+                    .recv_timeout(timeout)
+                    .expect("completed sample waited for a next-interval writer");
+                record(active);
+            });
+            writer_started.recv_timeout(timeout).expect("next-interval writer did not start");
+            drop(sample);
+            // A timed-out writer already reports the failure and releases its guard.
+            let _ = dropped.send(());
+        });
+    }
+
+    #[test]
+    fn fixed_sample_drop_allows_next_interval_writer_to_continue() {
+        let recorder = FixedRecorder::builder().significant_digits(1).build().unwrap();
+        recorder.record_value(1).unwrap();
+        let sample = recorder.begin_interval_sample();
+        assert_eq!(sample.snapshot().get_count_at_value(1), Some(1));
+        drop_sample_during_next_write(&recorder.inner.core, sample, |h| h.record_value(2).unwrap());
+        let next = recorder.begin_interval_sample();
+        assert_eq!(next.snapshot().get_total_count(), 2);
+        assert_eq!(next.snapshot().get_count_at_value(2), Some(2));
+    }
+
+    #[test]
+    fn resizable_sample_drop_allows_next_interval_writer_to_continue() {
+        let recorder = ResizableRecorder::builder().significant_digits(1).build().unwrap();
+        recorder.record_value(1).unwrap();
+        let sample = recorder.begin_interval_sample();
+        assert_eq!(sample.snapshot().get_count_at_value(1), Some(1));
+        drop_sample_during_next_write(&recorder.inner.core, sample, |h| h.record_value(2).unwrap());
+        let next = recorder.begin_interval_sample();
+        assert_eq!(next.snapshot().get_total_count(), 2);
+        assert_eq!(next.snapshot().get_count_at_value(2), Some(2));
+    }
+
+    #[test]
+    fn double_sample_drop_allows_next_interval_writer_to_continue() {
+        let recorder = DoubleRecorder::builder().significant_digits(1).build().unwrap();
+        recorder.record_value(1.0).unwrap();
+        let sample = recorder.begin_interval_sample();
+        assert_eq!(sample.snapshot().get_count_at_value(1.0), 1);
+        drop_sample_during_next_write(&recorder.core, sample, |h| h.record_value(2.0).unwrap());
+        let next = recorder.begin_interval_sample();
+        assert_eq!(next.snapshot().get_total_count(), 2);
+        assert_eq!(next.snapshot().get_count_at_value(2.0), 2);
     }
 }

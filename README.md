@@ -241,9 +241,17 @@ count snapshots. Writers may continue to update count cells while a view is
 alive. Use recorder samples when the encoded or iterated data must represent a
 stable interval.
 
+On a live double read view, `get_percentile_at_or_below_value()` computes both
+counts from the same scan. The result stays between 0% and 100% even when
+writers record during the scan. Frozen snapshots can use their captured total
+and scan only through the requested bucket.
+
 Live concurrent read-view iterators are fallible: use `try_next()` and handle
 `IterationError::ConcurrentModification` if writers record after the view is
 captured.
+
+Adding a concurrent double histogram to itself doubles its counts in place.
+Writers can briefly wait while self-add scans the backing arrays.
 
 Concurrent double-histogram `add()` operations do not impose a global lock
 order. Opposing additions such as `a.add(&b)` and `b.add(&a)`, or a cycle of

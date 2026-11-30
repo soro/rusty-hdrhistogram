@@ -9,6 +9,7 @@ use hdrhistogram::{
     SaturatingSingleWriterDoubleRecorder, SingleWriterDoubleRecorder,
 };
 use std::sync::mpsc;
+use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
 
@@ -22,6 +23,63 @@ fn completes_without_deadlock(test: impl FnOnce() + Send + 'static) {
         .recv_timeout(Duration::from_secs(if cfg!(miri) { 180 } else { 30 }))
         .expect("operation stalled or panicked");
     worker.join().unwrap();
+}
+
+#[test]
+fn concurrent_double_self_add_doubles_each_bucket_in_place() {
+    completes_without_deadlock(|| {
+        let histogram = std::sync::Arc::new(ConcurrentDoubleHistogram::builder().significant_digits(1).build().unwrap());
+        let same_histogram = histogram.clone();
+        histogram.add(&same_histogram).unwrap();
+        assert_eq!(histogram.get_total_count(), 0);
+
+        let records = [(0.0, 3), (16.0, 2), (1.0, 4), (4_096.0, 5)];
+        for (value, count) in records {
+            histogram.record_value_with_count(value, count).unwrap();
+        }
+        histogram.record_value_with_count(8_192.0, 0).unwrap();
+        let max = histogram.get_max_value();
+        histogram.add(&same_histogram).unwrap();
+        for (value, count) in records {
+            assert_eq!(histogram.get_count_at_value(value), count * 2);
+        }
+        assert_eq!(histogram.get_total_count(), 28);
+        assert_eq!(histogram.get_count_at_value(8_192.0), 0);
+        assert_eq!(histogram.get_max_value(), max);
+    });
+}
+
+#[test]
+fn concurrent_double_self_add_racing_with_recording_preserves_totals() {
+    completes_without_deadlock(|| {
+        let histogram = ConcurrentDoubleHistogram::builder().significant_digits(1).build().unwrap();
+        let values = [0.0, 1.0, 2.0, 4.0];
+        let start = Barrier::new(values.len() + 1);
+        let repetitions = if cfg!(miri) { 8 } else { 1_000 };
+        for value in values {
+            histogram.record_value(value).unwrap();
+        }
+        thread::scope(|scope| {
+            for value in values {
+                let (histogram, start) = (&histogram, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..repetitions {
+                        histogram.record_value(value).unwrap();
+                    }
+                });
+            }
+            start.wait();
+            histogram.add(&histogram).unwrap();
+        });
+        let mut total = 0;
+        for value in values {
+            let count = histogram.get_count_at_value(value);
+            assert!((2 + repetitions..=2 + 2 * repetitions).contains(&count));
+            total += count;
+        }
+        assert_eq!(histogram.get_total_count(), total);
+    });
 }
 
 #[test]
@@ -214,6 +272,52 @@ fn saturating_tiny_double_values_keep_queries_and_later_records_usable() {
             .build()
             .unwrap());
     });
+}
+
+#[test]
+fn rejected_range_shifts_clamp_concurrent_records_to_committed_bounds() {
+    let histogram = SaturatingConcurrentDoubleHistogram::builder()
+        .highest_to_lowest_value_ratio(2)
+        .significant_digits(2)
+        .auto_resize(false)
+        .build()
+        .unwrap();
+    let (low, high) = {
+        let view = histogram.read_view();
+        (
+            view.get_current_lowest_trackable_non_zero_value(),
+            view.get_current_highest_trackable_value(),
+        )
+    };
+    // Populate both ends of the configured range so shifts in either
+    // direction fail. Use the histogram's own floating-point boundaries.
+    histogram.record_value(low).unwrap();
+    histogram.record_value(high * 0.875).unwrap();
+
+    let start = Barrier::new(4);
+    let iterations = if cfg!(miri) { 2 } else { 10_000 };
+    thread::scope(|scope| {
+        for (value, count) in [(low / 2.0, 1), (low / 2.0, 3), (high, 1), (high, 3)] {
+            let histogram = &histogram;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..iterations {
+                    if count == 1 {
+                        histogram.record_value(value).unwrap();
+                    } else {
+                        histogram.record_value_with_count(value, count).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(2 + 8 * iterations, histogram.get_total_count());
+    assert_eq!(1 + 4 * iterations, histogram.get_count_at_value(low));
+    assert_eq!(4 * iterations, histogram.get_count_at_value(high));
+    // An upward shift would have doubled the lower bound. A writer must
+    // never clamp its below-range sample to that provisional bound.
+    assert_eq!(0, histogram.get_count_at_value(2.0 * low));
 }
 
 #[test]

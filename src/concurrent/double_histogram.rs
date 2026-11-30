@@ -263,9 +263,25 @@ impl ConcurrentDoubleReadView<'_> {
         get_value_at_percentile_for_histogram(self, percentile) as f64 * self.integer_to_double_value_conversion_ratio()
     }
 
+    /// Return the percentage at or below `value` from one scan of the live
+    /// buckets. Recordings can overlap the scan, so the result is approximate.
     pub fn get_percentile_at_or_below_value(&self, value: f64) -> f64 {
         let integer_value = to_integer_value_clamped_for_histogram(self, value);
-        get_percentile_at_or_below_value_for_histogram(self, integer_value)
+        let index = self.settings().counts_array_index(integer_value);
+        let length = self.array_length();
+        if index >= length - 1 {
+            return 100.0;
+        }
+
+        // The captured total can predate every count read here. Use each
+        // observed bucket once so the numerator is a subset of the denominator.
+        let at_or_below: f64 = (0..=index).map(|i| self.unsafe_get_count_at_index(i) as f64).sum();
+        let above: f64 = (index + 1..length).map(|i| self.unsafe_get_count_at_index(i) as f64).sum();
+        let total = at_or_below + above;
+        if total == 0.0 {
+            return 100.0;
+        }
+        (at_or_below / total) * 100.0
     }
 
     pub fn size_of_equivalent_value_range(&self, value: f64) -> f64 {
@@ -754,7 +770,16 @@ impl<P: OverflowPolicy> ConcurrentDoubleHistogramWithPolicy<P> {
         self.publish_range_generation();
     }
 
+    /// Adding a histogram to itself doubles its counts in place. Each concurrent
+    /// bucket increment falls entirely before or after the doubling.
     pub fn add(&self, other: &Self) -> Result<(), RecordError> {
+        if std::ptr::eq(self, other) {
+            let mut mutation = self.integer_histogram.begin_structural_mutation();
+            let _gate = self.close_range_shift_gate();
+            mutation.flip();
+            mutation.double_counts();
+            return Ok(());
+        }
         let other_view = other.read_view();
         let other_ratio = other_view.integer_to_double_value_conversion_ratio();
         let mut iterator = RecordedValuesIterator::from_readable(other_view);
@@ -1084,16 +1109,11 @@ impl<P: OverflowPolicy> ConcurrentDoubleHistogramWithPolicy<P> {
     #[cold]
     #[inline(never)]
     fn shift_covered_range_to_the_right(&self, number_of_binary_orders_of_magnitude: u32) -> Result<(), RecordError> {
-        let mut new_lowest = self.current_lowest_value_in_auto_range();
-        let mut new_highest = self.current_highest_value_limit_in_auto_range();
-        let original_lowest = new_lowest;
-        let original_highest = new_highest;
         let shift_multiplier = 1.0 / (1_u64 << number_of_binary_orders_of_magnitude) as f64;
-        if !is_valid_range(
-            new_lowest * shift_multiplier,
-            new_highest * shift_multiplier,
-            self.lowest_tracking_integer_value(),
-        ) {
+        let new_lowest = self.current_lowest_value_in_auto_range() * shift_multiplier;
+        let highest = self.current_highest_value_limit_in_auto_range();
+        let shifted_highest = highest * shift_multiplier;
+        if !is_valid_range(new_lowest, shifted_highest, self.lowest_tracking_integer_value()) {
             return Err(RecordError::ValueOutOfRangeResizeDisabled);
         }
 
@@ -1102,56 +1122,33 @@ impl<P: OverflowPolicy> ConcurrentDoubleHistogramWithPolicy<P> {
         mutation.flip();
 
         let new_integer_to_double_value_conversion_ratio = mutation.integer_to_double_value_conversion_ratio() * shift_multiplier;
-        self.current_highest_value_limit_in_auto_range
-            .store((new_highest * shift_multiplier).to_bits(), Ordering::Relaxed);
-
-        let result = (|| {
-            if self.integer_histogram.get_total_count() > mutation.count_at_index(0)
-                && mutation
-                    .shift_values_left_with_conversion_ratio(
-                        number_of_binary_orders_of_magnitude,
-                        new_integer_to_double_value_conversion_ratio,
-                    )
-                    .is_err()
-            {
-                self.handle_shift_values_exception(&mut mutation, number_of_binary_orders_of_magnitude)?;
-                mutation
-                    .shift_values_left_with_conversion_ratio(
-                        number_of_binary_orders_of_magnitude,
-                        new_integer_to_double_value_conversion_ratio,
-                    )
-                    .map_err(|_| RecordError::ValueOutOfRangeResizeDisabled)?;
-                // Growth retains the high bound. Dividing and multiplying it
-                // back would risk an overflowing intermediate value.
-            } else {
-                new_highest *= shift_multiplier;
-            }
-            new_lowest *= shift_multiplier;
-            Ok(())
-        })();
-
-        if result.is_ok() {
-            self.set_trackable_value_range_with_mutation(&mut mutation, new_lowest, new_highest);
-            self.publish_range_generation();
+        let new_highest = if self.integer_histogram.get_total_count() > mutation.count_at_index(0)
+            && mutation
+                .shift_values_left_with_conversion_ratio(number_of_binary_orders_of_magnitude, new_integer_to_double_value_conversion_ratio)
+                .is_err()
+        {
+            self.handle_shift_values_exception(&mut mutation, number_of_binary_orders_of_magnitude)?;
+            mutation
+                .shift_values_left_with_conversion_ratio(number_of_binary_orders_of_magnitude, new_integer_to_double_value_conversion_ratio)
+                .map_err(|_| RecordError::ValueOutOfRangeResizeDisabled)?;
+            // Growing the backing preserves the high bound.
+            highest
         } else {
-            self.set_trackable_value_range_fields(original_lowest, original_highest);
-        }
-        result
+            shifted_highest
+        };
+        self.set_trackable_value_range_with_mutation(&mut mutation, new_lowest, new_highest);
+        self.publish_range_generation();
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
     fn shift_covered_range_to_the_left(&self, number_of_binary_orders_of_magnitude: u32) -> Result<(), RecordError> {
-        let mut new_lowest = self.current_lowest_value_in_auto_range();
-        let mut new_highest = self.current_highest_value_limit_in_auto_range();
-        let original_lowest = new_lowest;
-        let original_highest = new_highest;
-        let shift_multiplier = 1.0 * (1_u64 << number_of_binary_orders_of_magnitude) as f64;
-        if !is_valid_range(
-            new_lowest * shift_multiplier,
-            new_highest * shift_multiplier,
-            self.lowest_tracking_integer_value(),
-        ) {
+        let shift_multiplier = (1_u64 << number_of_binary_orders_of_magnitude) as f64;
+        let lowest = self.current_lowest_value_in_auto_range();
+        let shifted_lowest = lowest * shift_multiplier;
+        let new_highest = self.current_highest_value_limit_in_auto_range() * shift_multiplier;
+        if !is_valid_range(shifted_lowest, new_highest, self.lowest_tracking_integer_value()) {
             return Err(RecordError::ValueOutOfRangeResizeDisabled);
         }
 
@@ -1160,36 +1157,26 @@ impl<P: OverflowPolicy> ConcurrentDoubleHistogramWithPolicy<P> {
         mutation.flip();
 
         let new_integer_to_double_value_conversion_ratio = mutation.integer_to_double_value_conversion_ratio() * shift_multiplier;
-        self.current_lowest_value_in_auto_range
-            .store((new_lowest * shift_multiplier).to_bits(), Ordering::Relaxed);
-
-        let result = (|| {
-            if self.integer_histogram.get_total_count() > mutation.count_at_index(0)
-                && mutation
-                    .shift_values_right_with_conversion_ratio(
-                        number_of_binary_orders_of_magnitude,
-                        new_integer_to_double_value_conversion_ratio,
-                    )
-                    .is_err()
-            {
-                self.handle_shift_values_exception(&mut mutation, number_of_binary_orders_of_magnitude)?;
-                // Growth retains the low bound without underflow-prone
-                // divide-then-multiply cancellation.
-            } else {
-                // Scale once; Java currently double-scales this path.
-                new_lowest *= shift_multiplier;
-            }
-            new_highest *= shift_multiplier;
-            Ok(())
-        })();
-
-        if result.is_ok() {
-            self.set_trackable_value_range_with_mutation(&mut mutation, new_lowest, new_highest);
-            self.publish_range_generation();
+        let new_lowest = if self.integer_histogram.get_total_count() > mutation.count_at_index(0)
+            && mutation
+                .shift_values_right_with_conversion_ratio(
+                    number_of_binary_orders_of_magnitude,
+                    new_integer_to_double_value_conversion_ratio,
+                )
+                .is_err()
+        {
+            self.handle_shift_values_exception(&mut mutation, number_of_binary_orders_of_magnitude)?;
+            // Growing the backing preserves the low bound.
+            lowest
         } else {
-            self.set_trackable_value_range_fields(original_lowest, original_highest);
-        }
-        result
+            shifted_lowest
+        };
+        // Writers read bounds before entering the gate. A failed shift keeps
+        // its generation, so even while the gate is closed they must only see
+        // bounds we can commit to.
+        self.set_trackable_value_range_with_mutation(&mut mutation, new_lowest, new_highest);
+        self.publish_range_generation();
+        Ok(())
     }
 
     fn handle_shift_values_exception(
